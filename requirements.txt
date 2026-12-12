@@ -1,0 +1,6 @@
+mcp>=2.3.0
+uvicorn>=0.56.0
+pyjwt>=2.15.1
+jsonschema>=4.26.0
+anthropic>=2.20.0
+pytest>=9.2.0
