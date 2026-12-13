@@ -147,10 +147,19 @@ class Dispatcher:
         if fresh.fingerprint() != approval.fingerprint:
             raise ApprovalError(409, "Something changed since the preview. Ask for a new one.")
 
-        # Claim the approval. Only one request can ever get past this line.
+        # Claim the approval. Only one request can ever get past this line, and
+        # only while the approval is still pending: a Cancel or the expiry that
+        # landed during the checks above wins.
         if not self.commits.claim(approval_id):
             saved = self.commits.get(approval_id)
-            return self._saved_result(saved)
+            if saved is not None:
+                return self._saved_result(saved)
+            current = self.approvals.get(approval_id)
+            if current.status == "cancelled":
+                raise ApprovalError(409, "This change was cancelled")
+            if current.expired():
+                raise ApprovalError(410, "This approval has expired. Ask for a new preview.")
+            raise ApprovalError(409, f"This change can't be approved: it is {current.status}")
 
         cid = ai_cid(approval_id)
         commit_ctx = ToolContext(

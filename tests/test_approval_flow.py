@@ -267,3 +267,52 @@ def test_every_write_tool_in_the_registry_needs_approval():
     writes = [t.name for t in booking_tools.TOOLS if t.mutation]
     assert writes == ["create_booking", "cancel_booking"]
     assert all(t.needs_approval for t in booking_tools.TOOLS if t.mutation)
+
+
+# ------------------------------------------------------------ race windows
+
+
+def _swap_preview(dispatcher, tool_name, during_recheck):
+    """Run `during_recheck` while approve() is re-running the preview: the gap
+    between approve's status check and its claim."""
+    from dataclasses import replace as dc_replace
+
+    tool = dispatcher.tools[tool_name]
+
+    def preview_then_interfere(args, ctx):
+        result = tool.preview(args, ctx)
+        during_recheck()
+        return result
+
+    dispatcher.tools[tool_name] = dc_replace(tool, preview=preview_then_interfere)
+
+
+def test_cancel_during_approve_wins_and_nothing_is_written(dispatcher):
+    cid = preview(dispatcher)["confirmation_id"]
+    alice = web_as(dispatcher.settings, "alice")
+    cancelled = []
+    _swap_preview(dispatcher, "create_booking", lambda: cancelled.append(dispatcher.cancel(cid, alice)))
+
+    with pytest.raises(ApprovalError, match="cancelled") as err:
+        dispatcher.approve(cid, alice)
+
+    assert cancelled[0]["status"] == "cancelled"
+    assert err.value.status == 409
+    assert api.count_bookings(dispatcher.db) == 0
+    assert api.count_charges(dispatcher.db, "alice") == 0
+
+
+def test_expiry_during_approve_wins_and_nothing_is_written(dispatcher):
+    import sqlite3
+
+    cid = preview(dispatcher)["confirmation_id"]
+
+    def expire():
+        with sqlite3.connect(dispatcher.settings.db_path) as conn:
+            conn.execute("UPDATE approvals SET expires_at = 0 WHERE id = ?", (cid,))
+
+    _swap_preview(dispatcher, "create_booking", expire)
+    with pytest.raises(ApprovalError) as err:
+        dispatcher.approve(cid, web_as(dispatcher.settings, "alice"))
+    assert err.value.status == 410
+    assert api.count_bookings(dispatcher.db) == 0

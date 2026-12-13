@@ -111,19 +111,27 @@ class CommitStore:
     def __init__(self, db: Database):
         self.db = db
 
-    def claim(self, approval_id: str) -> bool:
-        """True only for the first caller. Everyone else gets False.
+    def claim(self, approval_id: str, now: Optional[float] = None) -> bool:
+        """True only for the first caller, and only while the approval is
+        still pending and not expired. Everyone else gets False.
 
-        The INSERT is atomic: two requests arriving at the same moment can't
-        both succeed, because approval_id is the PRIMARY KEY.
+        Two things make this safe:
+        * approval_id is the PRIMARY KEY, so two requests can't both insert.
+        * The insert happens only if the approval is still pending, checked in
+          the same statement. Checking first and inserting later leaves a gap:
+          a Cancel (or the expiry) landing in between would be ignored, and
+          the booking would still be made.
         """
+        now = now or time.time()
         try:
             with self.db.tx() as conn:
-                conn.execute(
-                    "INSERT INTO commits (approval_id, status) VALUES (?, 'in_progress')",
-                    (approval_id,),
+                cur = conn.execute(
+                    "INSERT INTO commits (approval_id, status)"
+                    " SELECT ?, 'in_progress' WHERE EXISTS ("
+                    "   SELECT 1 FROM approvals WHERE id = ? AND status = 'pending' AND expires_at > ?)",
+                    (approval_id, approval_id, now),
                 )
-            return True
+                return cur.rowcount == 1
         except sqlite3.IntegrityError:
             return False
 

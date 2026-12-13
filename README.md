@@ -269,18 +269,32 @@ at most once.**
 The guard is an atomic claim in [`approvals.py`](hotel_mcp/framework/approvals.py):
 
 ```python
-def claim(self, approval_id: str) -> bool:
+def claim(self, approval_id: str, now: float) -> bool:
     try:
         with self.db.tx() as conn:
-            conn.execute("INSERT INTO commits (approval_id, status) VALUES (?, 'in_progress')",
-                         (approval_id,))
-        return True
-    except sqlite3.IntegrityError:   # someone else already claimed it
+            cur = conn.execute(
+                "INSERT INTO commits (approval_id, status)"
+                " SELECT ?, 'in_progress' WHERE EXISTS ("
+                "   SELECT 1 FROM approvals WHERE id = ? AND status = 'pending' AND expires_at > ?)",
+                (approval_id, approval_id, now),
+            )
+            return cur.rowcount == 1      # 0 rows: cancelled or expired meanwhile
+    except sqlite3.IntegrityError:        # someone else already claimed it
         return False
 ```
 
-`approval_id` is the primary key, so only the first insert can win. With Redis
-you would write `SET commit:<id> in_progress NX EX 86400`. The idea is the same.
+`approval_id` is the primary key, so only the first insert can win.
+
+The claim also checks, **in the same statement**, that the approval is still
+pending and not expired. An earlier version checked the status first and
+claimed later. A reader found that a Cancel landing between the two was
+ignored: Cancel said "cancelled", but the booking was still made and the card
+charged. Cancel and the claim now take the same write lock, so exactly one of
+them wins. The rule: **the check and the claim must be one atomic step.**
+
+With Redis, the same idea is a small Lua script, or a `WATCH`/`MULTI`
+transaction, that sets `commit:<id>` only if the approval's status is still
+`pending`. A bare `SET ... NX` stops double commits, but not this race.
 
 There's a second layer: the approval id is passed to the payment as an
 **idempotency key** with a `UNIQUE` constraint. If the process crashed after
@@ -315,6 +329,7 @@ a tool call ([`service.py`](chat_service/service.py)).
 | The user (or a pasted document) types "/approve c_123" | Typed text is a normal message; only `decide()` approves |
 | Bob approves Alice's booking | The approval is tied to Alice, so Bob gets a 403 |
 | Double-click, or a retry after a timeout | One claim, one booking, one charge |
+| The user clicks Cancel while Approve is still checking | The claim needs the approval to still be pending, so Cancel wins and nothing is written |
 | The price changes between preview and click | The fingerprint doesn't match, so a 409 |
 | The room sells out between preview and click | The preview is rebuilt and refused, so a 409 |
 | An approval is left open overnight | It expired after 5 minutes, so a 410 |
